@@ -1,0 +1,146 @@
+
+name: GitHub Repository Mirror Backup
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Backup repositories
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          SOURCE_USER: noman2111
+          DEST_USER: NoumanShabeer
+        run: |
+          set -uo pipefail
+
+          mkdir -p "$RUNNER_TEMP/backup"
+          cd "$RUNNER_TEMP/backup"
+
+          SUCCESS=0
+          FAILED=0
+          SKIPPED=0
+
+          SOURCE_AUTH=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w 0)
+          DEST_AUTH=$(printf 'x-access-token:%s' "$BACKUP_TOKEN" | base64 -w 0)
+
+          # Discover source repositories
+          if ! GH_TOKEN="$SOURCE_TOKEN" gh api \
+            --paginate "users/$SOURCE_USER/repos?per_page=100" \
+            --jq '.[].name' > repos.txt; then
+            echo "Repository discovery failed."
+            exit 1
+          fi
+
+          TOTAL=$(wc -l < repos.txt)
+          echo "Discovered $TOTAL repositories."
+
+          while read -r repo; do
+            [ -z "$repo" ] && continue
+
+            if [[ "$repo" == "repo-backup-test" ]]; then
+              echo "Skipping backup automation repository: $repo"
+              SKIPPED=$((SKIPPED + 1))
+              continue
+            fi
+
+            echo "Backing up: $repo"
+
+            # Check destination repository
+            if GH_TOKEN="$BACKUP_TOKEN" gh api \
+              "repos/$DEST_USER/$repo" >/dev/null 2>&1; then
+              echo "Destination repository already exists."
+            else
+              echo "Creating private destination repository..."
+
+              if ! GH_TOKEN="$BACKUP_TOKEN" gh api \
+                -X POST "user/repos" \
+                -f name="$repo" \
+                -f private=true \
+                -f description="Automated mirror backup of $SOURCE_USER/$repo" \
+                >/dev/null; then
+                echo "Failed to create destination: $repo"
+                FAILED=$((FAILED + 1))
+                continue
+              fi
+            fi
+
+            # Clone source repository
+            if ! git \
+              -c http.https://github.com/.extraheader="AUTHORIZATION: basic $SOURCE_AUTH" \
+              clone --mirror \
+              "https://github.com/$SOURCE_USER/$repo.git" \
+              "$repo.git"; then
+              echo "Clone failed: $repo"
+              FAILED=$((FAILED + 1))
+              rm -rf "$repo.git"
+              continue
+            fi
+
+            cd "$repo.git"
+
+            # Push mirror to destination
+            if git \
+              -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
+              push --mirror \
+              "https://github.com/$DEST_USER/$repo.git"; then
+
+              echo "Backup successful: $repo"
+              SUCCESS=$((SUCCESS + 1))
+            else
+              echo "Push failed: $repo"
+              FAILED=$((FAILED + 1))
+            fi
+
+            cd "$RUNNER_TEMP/backup"
+            rm -rf "$repo.git"
+
+          done < repos.txt
+
+          echo "SUCCESS=$SUCCESS" >> "$GITHUB_ENV"
+          echo "FAILED=$FAILED" >> "$GITHUB_ENV"
+          echo "SKIPPED=$SKIPPED" >> "$GITHUB_ENV"
+
+          echo "## Repository Backup Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Successful: $SUCCESS" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Failed: $FAILED" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Skipped: $SKIPPED" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$FAILED" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Slack Success Notification
+        if: success()
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+          SUCCESS: ${{ env.SUCCESS }}
+          FAILED: ${{ env.FAILED }}
+          SKIPPED: ${{ env.SKIPPED }}
+        run: |
+          curl --fail --silent --show-error \
+            -X POST \
+            -H 'Content-type: application/json' \
+            --data "{\"text\":\":white_check_mark: *Repo backup succeeded*\nSuccessful: $SUCCESS | Failed: $FAILED | Skipped: $SKIPPED\n*View run:* https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} · ${GITHUB_REPOSITORY}\"}" \
+            "$SLACK_WEBHOOK"
+
+      - name: Slack Failure Notification
+        if: failure()
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+        run: |
+          curl --fail --silent --show-error \
+            -X POST \
+            -H 'Content-type: application/json' \
+            --data "{\"text\":\":x: *Repo backup failed*\nOne or more repositories failed, or the backup workflow encountered an error.\n*View run:* https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} · ${GITHUB_REPOSITORY}\"}" \
+            "$SLACK_WEBHOOK"
