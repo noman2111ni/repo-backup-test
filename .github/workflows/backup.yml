@@ -18,22 +18,23 @@ jobs:
         env:
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
           BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          BACKUP_REPO: all-repos-backup
         run: |
+          set +e
           set -uo pipefail
-
-          mkdir -p "$RUNNER_TEMP/backup"
-          cd "$RUNNER_TEMP/backup"
 
           SUCCESS=0
           FAILED=0
           SKIPPED=0
-          DEFERRED=0
           CHANGED=0
-          CREATED=0
-          MAX_CREATE=10        # ek run mein max naye repos
-          CREATE_DELAY=10      # create ke baad sleep (seconds)
 
-          # Usernames token se detect karein (hard-code nahi, typo ka masla nahi)
+          WORK="$RUNNER_TEMP/backup"
+          SRC_DIR="$WORK/src"
+          DEST_DIR="$WORK/dest"
+          mkdir -p "$SRC_DIR"
+          cd "$WORK"
+
+          # Usernames token se detect karein
           SOURCE_USER=$(GH_TOKEN="$SOURCE_TOKEN" gh api user --jq '.login')
           DEST_USER=$(GH_TOKEN="$BACKUP_TOKEN" gh api user --jq '.login')
 
@@ -44,32 +45,45 @@ jobs:
 
           echo "Source account: $SOURCE_USER"
           echo "Destination account: $DEST_USER"
+          echo "Backup repository: $DEST_USER/$BACKUP_REPO"
 
           SOURCE_AUTH=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w 0)
           DEST_AUTH=$(printf 'x-access-token:%s' "$BACKUP_TOKEN" | base64 -w 0)
 
-          create_repo() {
-            local name=$1 attempt=1 out wait
-            while true; do
-              if out=$(GH_TOKEN="$BACKUP_TOKEN" gh api -X POST "user/repos" \
-                  -f name="$name" \
-                  -F private=true \
-                  -f description="Automated mirror backup of $SOURCE_USER/$name" 2>&1); then
-                return 0
-              fi
-              if echo "$out" | grep -qiE 'rate limit|HTTP 403|HTTP 429' && [ "$attempt" -lt 4 ]; then
-                wait=$((attempt * 90))
-                echo "Rate limited. Waiting ${wait}s (attempt $attempt/3)..."
-                sleep "$wait"
-                attempt=$((attempt + 1))
-              else
-                echo "$out"
-                return 1
-              fi
-            done
-          }
+          sgit() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $SOURCE_AUTH" "$@"; }
+          dgit() { git -C "$DEST_DIR" -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" "$@"; }
 
-          # Discover source repositories (sirf apne owned repos)
+          # Backup repository sirf pehli baar banegi
+          check_err=$(GH_TOKEN="$BACKUP_TOKEN" gh api "repos/$DEST_USER/$BACKUP_REPO" 2>&1 >/dev/null)
+          if [ $? -ne 0 ]; then
+            if echo "$check_err" | grep -q "HTTP 404"; then
+              echo "Creating private backup repository..."
+              if ! GH_TOKEN="$BACKUP_TOKEN" gh api -X POST "user/repos" \
+                  -f name="$BACKUP_REPO" \
+                  -F private=true \
+                  -f description="Automated backup of all repositories from $SOURCE_USER" >/dev/null; then
+                echo "Failed to create backup repository."
+                exit 1
+              fi
+              sleep 5
+            else
+              echo "Could not check backup repository: $check_err"
+              exit 1
+            fi
+          fi
+
+          # Backup repository clone karein
+          if ! git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
+              clone "https://github.com/$DEST_USER/$BACKUP_REPO.git" "$DEST_DIR"; then
+            echo "Could not clone backup repository."
+            exit 1
+          fi
+
+          dgit config user.name "backup-bot"
+          dgit config user.email "backup-bot@users.noreply.github.com"
+          dgit checkout -B main >/dev/null 2>&1
+
+          # Source repositories discover karein
           if ! GH_TOKEN="$SOURCE_TOKEN" gh api \
             --paginate "user/repos?per_page=100&affiliation=owner" \
             --jq '.[].name' > repos.txt; then
@@ -91,83 +105,57 @@ jobs:
 
             echo "Backing up: $repo"
 
-            # Check destination repository (404 vs other errors alag handle)
-            check_err=$(GH_TOKEN="$BACKUP_TOKEN" gh api "repos/$DEST_USER/$repo" 2>&1 >/dev/null)
-            check_rc=$?
-
-            if [ $check_rc -eq 0 ]; then
-              echo "Destination repository already exists."
-            elif echo "$check_err" | grep -q "HTTP 404"; then
-              if [ "$CREATED" -ge "$MAX_CREATE" ]; then
-                echo "Create cap reached ($MAX_CREATE). Deferring $repo to next run."
-                DEFERRED=$((DEFERRED + 1))
-                continue
-              fi
-
-              echo "Creating private destination repository..."
-              if ! create_repo "$repo"; then
-                echo "Failed to create destination: $repo"
-                FAILED=$((FAILED + 1))
-                continue
-              fi
-              CREATED=$((CREATED + 1))
-              sleep "$CREATE_DELAY"
-            else
-              echo "Could not check destination ($repo): $check_err"
-              FAILED=$((FAILED + 1))
-              continue
-            fi
-
-            # Debug: source access check
-            src_code=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_USER/$repo" --jq '.permissions.pull' 2>&1)
-            echo "Source access for $repo: $src_code"
-
-            # Clone source repository
-            if ! git \
-              -c http.https://github.com/.extraheader="AUTHORIZATION: basic $SOURCE_AUTH" \
-              clone --mirror \
-              "https://github.com/$SOURCE_USER/$repo.git" \
-              "$repo.git"; then
+            rm -rf "$SRC_DIR/$repo"
+            if ! sgit clone --depth 1 \
+                "https://github.com/$SOURCE_USER/$repo.git" "$SRC_DIR/$repo"; then
               echo "Clone failed: $repo"
               FAILED=$((FAILED + 1))
-              rm -rf "$repo.git"
+              rm -rf "$SRC_DIR/$repo"
               continue
             fi
 
-            cd "$repo.git"
+            # .git hata dein taake files folder ke taur par save hon
+            rm -rf "$SRC_DIR/$repo/.git"
 
-            # Push branches + tags, output capture karein taake change detect ho
-            push_out=$(git \
-              -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
-              push --prune \
-              "https://github.com/$DEST_USER/$repo.git" \
-              "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*" 2>&1)
-            push_rc=$?
-            echo "$push_out"
+            # Destination folder ko naye snapshot se replace karein
+            rm -rf "${DEST_DIR:?}/$repo"
+            mkdir -p "$DEST_DIR/$repo"
+            cp -a "$SRC_DIR/$repo/." "$DEST_DIR/$repo/"
+            rm -rf "$SRC_DIR/$repo"
 
-            if [ $push_rc -eq 0 ]; then
-              echo "Backup successful: $repo"
-              SUCCESS=$((SUCCESS + 1))
-              if ! echo "$push_out" | grep -q "Everything up-to-date"; then
-                CHANGED=$((CHANGED + 1))
-              fi
+            dgit add -A -- "$repo"
+            if ! dgit diff --cached --quiet -- "$repo"; then
+              CHANGED=$((CHANGED + 1))
+              echo "Changes detected in: $repo"
             else
-              echo "Push failed: $repo"
-              FAILED=$((FAILED + 1))
+              echo "No changes: $repo"
             fi
 
-            cd "$RUNNER_TEMP/backup"
-            rm -rf "$repo.git"
-
+            SUCCESS=$((SUCCESS + 1))
           done < repos.txt
 
-          TOTAL_BACKUP=$((SUCCESS + FAILED + DEFERRED))
+          # Ek hi commit aur ek hi push
+          if ! dgit diff --cached --quiet; then
+            dgit commit -q -m "Backup $(date -u +'%Y-%m-%d %H:%M UTC')"
+            push_out=$(dgit push origin HEAD:main 2>&1)
+            push_rc=$?
+            echo "$push_out"
+            if [ $push_rc -ne 0 ]; then
+              echo "Push failed."
+              FAILED=$((FAILED + SUCCESS))
+              SUCCESS=0
+              CHANGED=0
+            fi
+          else
+            echo "Nothing to commit. Backup already up to date."
+          fi
+
+          TOTAL_BACKUP=$((SUCCESS + FAILED))
 
           {
             echo "SUCCESS=$SUCCESS"
             echo "FAILED=$FAILED"
             echo "SKIPPED=$SKIPPED"
-            echo "DEFERRED=$DEFERRED"
             echo "CHANGED=$CHANGED"
             echo "TOTAL_BACKUP=$TOTAL_BACKUP"
           } >> "$GITHUB_ENV"
@@ -178,7 +166,6 @@ jobs:
             echo "- Changed: $CHANGED"
             echo "- Failed: $FAILED"
             echo "- Skipped: $SKIPPED"
-            echo "- Deferred (next run): $DEFERRED"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$FAILED" -gt 0 ]; then
@@ -192,15 +179,11 @@ jobs:
           SUCCESS: ${{ env.SUCCESS }}
           TOTAL_BACKUP: ${{ env.TOTAL_BACKUP }}
           CHANGED: ${{ env.CHANGED }}
-          DEFERRED: ${{ env.DEFERRED }}
         run: |
           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
 
           LINE="${SUCCESS}/${TOTAL_BACKUP} repos backed up — ${CHANGED} changed."
-          if [ "${DEFERRED:-0}" -gt 0 ]; then
-            LINE="$LINE ${DEFERRED} deferred to next run."
-          fi
 
           PAYLOAD=$(jq -n \
             --arg text ":white_check_mark: Repo backup succeeded" \
