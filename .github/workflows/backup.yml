@@ -34,9 +34,12 @@ jobs:
           SOURCE_AUTH=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w 0)
           DEST_AUTH=$(printf 'x-access-token:%s' "$BACKUP_TOKEN" | base64 -w 0)
 
+          # Verify source token account
+          GH_TOKEN="$SOURCE_TOKEN" gh api user --jq '.login'
+
           # Discover source repositories
           if ! GH_TOKEN="$SOURCE_TOKEN" gh api \
-            --paginate "users/$SOURCE_USER/repos?per_page=100" \
+            --paginate "user/repos?per_page=100" \
             --jq '.[].name' > repos.txt; then
             echo "Repository discovery failed."
             exit 1
