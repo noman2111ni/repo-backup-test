@@ -18,6 +18,8 @@ jobs:
         env:
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
           BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          SOURCE_USER: ${{ secrets.SOURCE_USER }}
+          DEST_USER: ${{ secrets.DEST_USER }}
           BACKUP_REPO: all-repos-backup
         run: |
           set +e
@@ -34,12 +36,8 @@ jobs:
           mkdir -p "$SRC_DIR"
           cd "$WORK"
 
-          # Usernames token se detect karein
-          SOURCE_USER=$(GH_TOKEN="$SOURCE_TOKEN" gh api user --jq '.login')
-          DEST_USER=$(GH_TOKEN="$BACKUP_TOKEN" gh api user --jq '.login')
-
-          if [ -z "$SOURCE_USER" ] || [ -z "$DEST_USER" ]; then
-            echo "Could not detect source/destination account. Check tokens."
+          if [ -z "${SOURCE_USER:-}" ] || [ -z "${DEST_USER:-}" ]; then
+            echo "SOURCE_USER or DEST_USER secret is missing or empty."
             exit 1
           fi
 
@@ -58,10 +56,25 @@ jobs:
           if [ $? -ne 0 ]; then
             if echo "$check_err" | grep -q "HTTP 404"; then
               echo "Creating private backup repository..."
-              if ! GH_TOKEN="$BACKUP_TOKEN" gh api -X POST "user/repos" \
-                  -f name="$BACKUP_REPO" \
-                  -F private=true \
-                  -f description="Automated backup of all repositories from $SOURCE_USER" >/dev/null; then
+              created=0
+              for attempt in 1 2 3; do
+                if out=$(GH_TOKEN="$BACKUP_TOKEN" gh api -X POST "user/repos" \
+                    -f name="$BACKUP_REPO" \
+                    -F private=true \
+                    -f description="Automated backup of all repositories from $SOURCE_USER" 2>&1); then
+                  created=1
+                  break
+                fi
+                if echo "$out" | grep -qiE 'rate limit|HTTP 403|HTTP 429'; then
+                  wait_s=$((attempt * 300))
+                  echo "Rate limited. Waiting ${wait_s}s (attempt $attempt/3)..."
+                  sleep "$wait_s"
+                else
+                  echo "$out"
+                  break
+                fi
+              done
+              if [ "$created" -ne 1 ]; then
                 echo "Failed to create backup repository."
                 exit 1
               fi
