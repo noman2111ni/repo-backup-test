@@ -1,8 +1,9 @@
-name: GitHub Repository Mirror Backup
+
+name: ColtraneHyde Mirror Backup
 
 on:
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "30 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,16 +12,19 @@ permissions:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
-      - name: Backup repositories
+      - name: Mirror repositories and generate manifest
         env:
-          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
-          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
-          SOURCE_USER: ${{ secrets.SOURCE_USER }}
-          DEST_USER: ${{ secrets.DEST_USER }}
-          BACKUP_REPO: all-repos-backup
+          SOURCE_TOKEN: ${{ secrets.CH_SOURCE_TOKEN }}
+          BACKUP_TOKEN: ${{ secrets.CH_BACKUP_TOKEN }}
+          SOURCE_ORG: ${{ secrets.CH_SOURCE_ORG }}
+          DEST_OWNER: ${{ secrets.CH_DEST_OWNER }}
+          MANIFEST_REPO: coltranehyde-mirror-manifest
+          SKIP_REPOS: "NorthStar,server-monitoring"
+          MAX_CREATE: "10"
+          CREATE_DELAY: "10"
         run: |
           set +e
           set -uo pipefail
@@ -28,77 +32,52 @@ jobs:
           SUCCESS=0
           FAILED=0
           SKIPPED=0
+          DEFERRED=0
           CHANGED=0
+          CREATED=0
 
-          WORK="$RUNNER_TEMP/backup"
-          SRC_DIR="$WORK/src"
-          DEST_DIR="$WORK/dest"
-          mkdir -p "$SRC_DIR"
+          WORK="$RUNNER_TEMP/mirror"
+          mkdir -p "$WORK"
           cd "$WORK"
-
-          if [ -z "${SOURCE_USER:-}" ] || [ -z "${DEST_USER:-}" ]; then
-            echo "SOURCE_USER or DEST_USER secret is missing or empty."
-            exit 1
-          fi
-
-          echo "Source account: $SOURCE_USER"
-          echo "Destination account: $DEST_USER"
-          echo "Backup repository: $DEST_USER/$BACKUP_REPO"
 
           SOURCE_AUTH=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w 0)
           DEST_AUTH=$(printf 'x-access-token:%s' "$BACKUP_TOKEN" | base64 -w 0)
 
-          sgit() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $SOURCE_AUTH" "$@"; }
-          dgit() { git -C "$DEST_DIR" -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" "$@"; }
-
-          # Backup repository sirf pehli baar banegi
-          check_err=$(GH_TOKEN="$BACKUP_TOKEN" gh api "repos/$DEST_USER/$BACKUP_REPO" 2>&1 >/dev/null)
-          if [ $? -ne 0 ]; then
-            if echo "$check_err" | grep -q "HTTP 404"; then
-              echo "Creating private backup repository..."
-              created=0
-              for attempt in 1 2 3; do
-                if out=$(GH_TOKEN="$BACKUP_TOKEN" gh api -X POST "user/repos" \
-                    -f name="$BACKUP_REPO" \
-                    -F private=true \
-                    -f description="Automated backup of all repositories from $SOURCE_USER" 2>&1); then
-                  created=1
-                  break
-                fi
-                if echo "$out" | grep -qiE 'rate limit|HTTP 403|HTTP 429'; then
-                  wait_s=$((attempt * 300))
-                  echo "Rate limited. Waiting ${wait_s}s (attempt $attempt/3)..."
-                  sleep "$wait_s"
-                else
-                  echo "$out"
-                  break
-                fi
-              done
-              if [ "$created" -ne 1 ]; then
-                echo "Failed to create backup repository."
-                exit 1
-              fi
-              sleep 5
-            else
-              echo "Could not check backup repository: $check_err"
-              exit 1
-            fi
-          fi
-
-          # Backup repository clone karein
-          if ! git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
-              clone "https://github.com/$DEST_USER/$BACKUP_REPO.git" "$DEST_DIR"; then
-            echo "Could not clone backup repository."
+          if [ -z "$SOURCE_ORG" ] || [ -z "$DEST_OWNER" ]; then
+            echo "Missing source or destination configuration."
             exit 1
           fi
 
-          dgit config user.name "backup-bot"
-          dgit config user.email "backup-bot@users.noreply.github.com"
-          dgit checkout -B main >/dev/null 2>&1
+          echo "Source: $SOURCE_ORG"
+          echo "Destination: $DEST_OWNER"
 
-          # Source repositories discover karein
-          if ! GH_TOKEN="$SOURCE_TOKEN" gh api \
-            --paginate "user/repos?per_page=100&affiliation=owner" \
+          create_repo() {
+            local name=$1 attempt=1 out wait_s
+
+            while true; do
+              if out=$(GH_TOKEN="$BACKUP_TOKEN" gh api \
+                -X POST "user/repos" \
+                -f name="$name" \
+                -F private=true \
+                -f description="Mirror backup of $SOURCE_ORG/$name" 2>&1); then
+                return 0
+              fi
+
+              if echo "$out" | grep -qiE 'rate limit|HTTP 403|HTTP 429' && [ "$attempt" -lt 4 ]; then
+                wait_s=$((attempt * 300))
+                echo "Rate limited. Waiting ${wait_s}s..."
+                sleep "$wait_s"
+                attempt=$((attempt + 1))
+              else
+                echo "$out"
+                return 1
+              fi
+            done
+          }
+
+          # Discover source repositories
+          if ! GH_TOKEN="$SOURCE_TOKEN" gh api --paginate \
+            "orgs/$SOURCE_ORG/repos?per_page=100&type=all" \
             --jq '.[].name' > repos.txt; then
             echo "Repository discovery failed."
             exit 1
@@ -107,78 +86,214 @@ jobs:
           TOTAL=$(wc -l < repos.txt)
           echo "Discovered $TOTAL repositories."
 
+          IFS=',' read -r -a SKIP_LIST <<< "$SKIP_REPOS"
+
+          mkdir -p "$WORK/manifest/repos"
+
           while read -r repo; do
             [ -z "$repo" ] && continue
 
-            if [[ "$repo" == "repo-backup-test" ]]; then
-              echo "Skipping backup automation repository: $repo"
+            skip=0
+            for s in "${SKIP_LIST[@]}"; do
+              s=$(echo "$s" | xargs)
+              if [ "$repo" = "$s" ]; then skip=1; fi
+            done
+
+            if [ "$skip" -eq 1 ]; then
+              echo "Skipping: $repo"
               SKIPPED=$((SKIPPED + 1))
               continue
             fi
 
             echo "Backing up: $repo"
 
-            rm -rf "$SRC_DIR/$repo"
-            if ! sgit clone --depth 1 \
-                "https://github.com/$SOURCE_USER/$repo.git" "$SRC_DIR/$repo"; then
-              echo "Clone failed: $repo"
+            check_err=$(GH_TOKEN="$BACKUP_TOKEN" gh api \
+              "repos/$DEST_OWNER/$repo" 2>&1 >/dev/null)
+            check_rc=$?
+
+            if [ $check_rc -eq 0 ]; then
+              echo "Destination exists."
+            elif echo "$check_err" | grep -q "HTTP 404"; then
+              if [ "$CREATED" -ge "$MAX_CREATE" ]; then
+                echo "Create cap reached. Deferring $repo."
+                DEFERRED=$((DEFERRED + 1))
+                continue
+              fi
+
+              echo "Creating private repository..."
+              if ! create_repo "$repo"; then
+                FAILED=$((FAILED + 1))
+                continue
+              fi
+
+              CREATED=$((CREATED + 1))
+              sleep "$CREATE_DELAY"
+            else
+              echo "Destination check failed: $check_err"
               FAILED=$((FAILED + 1))
-              rm -rf "$SRC_DIR/$repo"
               continue
             fi
 
-            # .git hata dein taake files folder ke taur par save hon
-            rm -rf "$SRC_DIR/$repo/.git"
+            rm -rf "$repo.git"
 
-            # Destination folder ko naye snapshot se replace karein
-            rm -rf "${DEST_DIR:?}/$repo"
-            mkdir -p "$DEST_DIR/$repo"
-            cp -a "$SRC_DIR/$repo/." "$DEST_DIR/$repo/"
-            rm -rf "$SRC_DIR/$repo"
-
-            dgit add -A -- "$repo"
-            if ! dgit diff --cached --quiet -- "$repo"; then
-              CHANGED=$((CHANGED + 1))
-              echo "Changes detected in: $repo"
-            else
-              echo "No changes: $repo"
+            # Mirror clone: all branches, tags and history
+            if ! git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $SOURCE_AUTH" \
+              clone --mirror "https://github.com/$SOURCE_ORG/$repo.git" "$repo.git"; then
+              echo "Clone failed: $repo"
+              FAILED=$((FAILED + 1))
+              rm -rf "$repo.git"
+              continue
             fi
 
-            SUCCESS=$((SUCCESS + 1))
+            cd "$repo.git"
+
+            push_out=$(git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
+              push --prune "https://github.com/$DEST_OWNER/$repo.git" \
+              "+refs/heads/*:refs/heads/*" \
+              "+refs/tags/*:refs/tags/*" 2>&1)
+            push_rc=$?
+
+            echo "$push_out"
+
+            if [ $push_rc -eq 0 ]; then
+              SUCCESS=$((SUCCESS + 1))
+              if ! echo "$push_out" | grep -q "Everything up-to-date"; then
+                CHANGED=$((CHANGED + 1))
+              fi
+            else
+              FAILED=$((FAILED + 1))
+            fi
+
+            cd "$WORK"
+            rm -rf "$repo.git"
+
+            # Branch inventory for manifest
+            branch_file="$WORK/manifest/repos/$repo.md"
+
+            {
+              echo "# $repo"
+              echo
+              echo "Source: https://github.com/$SOURCE_ORG/$repo"
+              echo "Mirror: https://github.com/$DEST_OWNER/$repo"
+              echo
+              echo "## Branches"
+              echo
+            } > "$branch_file"
+
+            if GH_TOKEN="$SOURCE_TOKEN" gh api --paginate \
+              "repos/$SOURCE_ORG/$repo/branches?per_page=100" \
+              --jq '.[] | "- `\(.name)` — `\(.commit.sha)`"' \
+              >> "$branch_file"; then
+              :
+            else
+              echo "Branch listing failed for $repo" >> "$branch_file"
+            fi
+
           done < repos.txt
 
-          # Ek hi commit aur ek hi push
-          if ! dgit diff --cached --quiet; then
-            dgit commit -q -m "Backup $(date -u +'%Y-%m-%d %H:%M UTC')"
-            push_out=$(dgit push origin HEAD:main 2>&1)
-            push_rc=$?
-            echo "$push_out"
-            if [ $push_rc -ne 0 ]; then
-              echo "Push failed."
-              FAILED=$((FAILED + SUCCESS))
-              SUCCESS=0
-              CHANGED=0
-            fi
-          else
-            echo "Nothing to commit. Backup already up to date."
-          fi
-
-          TOTAL_BACKUP=$((SUCCESS + FAILED))
+          # Summary values
+          TOTAL_BACKUP=$((SUCCESS + FAILED + DEFERRED))
 
           {
             echo "SUCCESS=$SUCCESS"
             echo "FAILED=$FAILED"
             echo "SKIPPED=$SKIPPED"
+            echo "DEFERRED=$DEFERRED"
             echo "CHANGED=$CHANGED"
             echo "TOTAL_BACKUP=$TOTAL_BACKUP"
           } >> "$GITHUB_ENV"
 
+          # Generate central MANIFEST.md
+          MANIFEST="$WORK/manifest/MANIFEST.md"
+
           {
-            echo "## Repository Backup Summary"
-            echo "- Backed up: $SUCCESS/$TOTAL_BACKUP"
+            echo "# ColtraneHyde Mirror Backup"
+            echo
+            echo "Last run: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo
+            echo "- Source organization: $SOURCE_ORG"
+            echo "- Destination account: $DEST_OWNER"
+            echo "- Successfully backed up: $SUCCESS"
+            echo "- Failed: $FAILED"
+            echo "- Skipped: $SKIPPED"
+            echo "- Deferred: $DEFERRED"
+            echo "- Changed: $CHANGED"
+            echo
+            echo "## Repositories"
+            echo
+            echo "| Repository | Source | Destination | Branch inventory |"
+            echo "|---|---|---|---|"
+          } > "$MANIFEST"
+
+          while read -r repo; do
+            [ -z "$repo" ] && continue
+
+            skip=0
+            for s in "${SKIP_LIST[@]}"; do
+              s=$(echo "$s" | xargs)
+              if [ "$repo" = "$s" ]; then skip=1; fi
+            done
+
+            if [ "$skip" -eq 1 ]; then
+              continue
+            fi
+
+            echo "| $repo | [Source](https://github.com/$SOURCE_ORG/$repo) | [Mirror](https://github.com/$DEST_OWNER/$repo) | [Branches](repos/$repo.md) |" >> "$MANIFEST"
+
+          done < repos.txt
+
+          {
+            echo
+            echo "## Excluded repositories"
+            echo
+            echo "$SKIP_REPOS"
+          } >> "$MANIFEST"
+
+          # Update central manifest repository
+          cd "$WORK"
+
+          if ! GH_TOKEN="$BACKUP_TOKEN" gh api \
+            "repos/$DEST_OWNER/$MANIFEST_REPO" >/dev/null 2>&1; then
+            echo "Manifest repository $MANIFEST_REPO must exist first."
+            exit 1
+          fi
+
+          rm -rf manifest-repo
+
+          if ! git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
+            clone "https://github.com/$DEST_OWNER/$MANIFEST_REPO.git" manifest-repo; then
+            echo "Manifest clone failed."
+            exit 1
+          fi
+
+          cp "$MANIFEST" manifest-repo/MANIFEST.md
+          mkdir -p manifest-repo/repos
+          cp "$WORK/manifest/repos/"*.md manifest-repo/repos/ 2>/dev/null || true
+
+          cd manifest-repo
+
+          git config user.name "GitHub Backup Bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add MANIFEST.md repos/
+
+          if git diff --cached --quiet; then
+            echo "Manifest unchanged."
+          else
+            git commit -m "Update ColtraneHyde backup manifest"
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
+              push origin HEAD
+          fi
+
+          # Workflow summary
+          {
+            echo "## ColtraneHyde Mirror Backup Summary"
+            echo "- Successful: $SUCCESS"
             echo "- Changed: $CHANGED"
             echo "- Failed: $FAILED"
             echo "- Skipped: $SKIPPED"
+            echo "- Deferred: $DEFERRED"
+            echo "- Manifest updated: $MANIFEST_REPO"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$FAILED" -gt 0 ]; then
@@ -192,18 +307,21 @@ jobs:
           SUCCESS: ${{ env.SUCCESS }}
           TOTAL_BACKUP: ${{ env.TOTAL_BACKUP }}
           CHANGED: ${{ env.CHANGED }}
+          DEFERRED: ${{ env.DEFERRED }}
         run: |
           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          REPO_NAME="${GITHUB_REPOSITORY#*/}"
 
-          LINE="${SUCCESS}/${TOTAL_BACKUP} repos backed up — ${CHANGED} changed."
+          LINE="${SUCCESS}/${TOTAL_BACKUP} repositories backed up — ${CHANGED} changed."
+
+          if [ "${DEFERRED:-0}" -gt 0 ]; then
+            LINE="$LINE ${DEFERRED} deferred."
+          fi
 
           PAYLOAD=$(jq -n \
-            --arg text ":white_check_mark: Repo backup succeeded" \
-            --arg title ":white_check_mark: *Repo backup succeeded*" \
+            --arg text ":white_check_mark: ColtraneHyde backup succeeded" \
             --arg line "$LINE" \
-            --arg link "<${RUN_URL}|View run> · ${REPO_NAME}" \
-            '{text: $text, attachments: [{color: "#2eb886", mrkdwn_in: ["text"], text: ($title + "\n" + $line + "\n" + $link)}]}')
+            --arg link "<${RUN_URL}|View run>" \
+            '{text: $text, attachments: [{color: "#2eb886", text: ($text + "\n" + $line + "\n" + $link)}]}')
 
           curl --fail --silent --show-error \
             -X POST \
@@ -220,20 +338,14 @@ jobs:
           TOTAL_BACKUP: ${{ env.TOTAL_BACKUP }}
         run: |
           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          REPO_NAME="${GITHUB_REPOSITORY#*/}"
 
-          if [ -n "${TOTAL_BACKUP:-}" ]; then
-            LINE="${SUCCESS}/${TOTAL_BACKUP} repos backed up — ${FAILED} failed."
-          else
-            LINE="Backup workflow encountered an error before finishing."
-          fi
+          LINE="Backup workflow failed. Successful: ${SUCCESS:-0}, failed: ${FAILED:-unknown}."
 
           PAYLOAD=$(jq -n \
-            --arg text ":x: Repo backup failed" \
-            --arg title ":x: *Repo backup failed*" \
+            --arg text ":x: ColtraneHyde backup failed" \
             --arg line "$LINE" \
-            --arg link "<${RUN_URL}|View run> · ${REPO_NAME}" \
-            '{text: $text, attachments: [{color: "#e01e5a", mrkdwn_in: ["text"], text: ($title + "\n" + $line + "\n" + $link)}]}')
+            --arg link "<${RUN_URL}|View run>" \
+            '{text: $text, attachments: [{color: "#e01e5a", text: ($text + "\n" + $line + "\n" + $link)}]}')
 
           curl --fail --silent --show-error \
             -X POST \
