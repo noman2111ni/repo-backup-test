@@ -8,11 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # TEST SWITCHES
-  DRY_RUN: "false"     # "true" = push nahi hoga, sirf local check
-  ONLY_REPOS: ""       # khali = saari repos. Test ke liye jaise "Foodstore"
-
 jobs:
   backup:
     runs-on: ubuntu-latest
@@ -34,40 +29,43 @@ jobs:
           FAILED=0
           SKIPPED=0
           CHANGED=0
-          MAX_BUNDLE_BYTES=$((95 * 1024 * 1024))
 
           WORK="$RUNNER_TEMP/backup"
-          MIRROR="$WORK/mirror"
+          SRC_DIR="$WORK/src"
           DEST_DIR="$WORK/dest"
-          mkdir -p "$MIRROR"
+
+          mkdir -p "$SRC_DIR"
           cd "$WORK"
 
           if [ -z "${SOURCE_USER:-}" ] || [ -z "${DEST_USER:-}" ]; then
-            echo "SOURCE_USER or DEST_USER secret is missing or empty."
+            echo "SOURCE_USER or DEST_USER secret is missing."
             exit 1
           fi
 
           echo "Source account: $SOURCE_USER"
           echo "Destination account: $DEST_USER"
           echo "Backup repository: $DEST_USER/$BACKUP_REPO"
-          echo "DRY_RUN=$DRY_RUN | ONLY_REPOS='$ONLY_REPOS'"
 
           SOURCE_AUTH=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w 0)
           DEST_AUTH=$(printf 'x-access-token:%s' "$BACKUP_TOKEN" | base64 -w 0)
 
-          sgit() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $SOURCE_AUTH" "$@"; }
-          dgit() { git -C "$DEST_DIR" -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" "$@"; }
+          sgit() {
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $SOURCE_AUTH" "$@"
+          }
 
-          # Backup repository check (sirf pehli baar banegi)
+          dgit() {
+            git -C "$DEST_DIR" -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" "$@"
+          }
+
+          # Backup repository check/create
           check_err=$(GH_TOKEN="$BACKUP_TOKEN" gh api "repos/$DEST_USER/$BACKUP_REPO" 2>&1 >/dev/null)
+
           if [ $? -ne 0 ]; then
             if echo "$check_err" | grep -q "HTTP 404"; then
-              if [ "$DRY_RUN" = "true" ]; then
-                echo "Backup repository does not exist. Dry run mein create nahi hoti."
-                exit 1
-              fi
               echo "Creating private backup repository..."
+
               created=0
+
               for attempt in 1 2 3; do
                 if out=$(GH_TOKEN="$BACKUP_TOKEN" gh api -X POST "user/repos" \
                     -f name="$BACKUP_REPO" \
@@ -76,19 +74,22 @@ jobs:
                   created=1
                   break
                 fi
+
                 if echo "$out" | grep -qiE 'rate limit|HTTP 403|HTTP 429'; then
                   wait_s=$((attempt * 300))
-                  echo "Rate limited. Waiting ${wait_s}s (attempt $attempt/3)..."
+                  echo "Rate limited. Waiting ${wait_s}s..."
                   sleep "$wait_s"
                 else
                   echo "$out"
                   break
                 fi
               done
+
               if [ "$created" -ne 1 ]; then
                 echo "Failed to create backup repository."
                 exit 1
               fi
+
               sleep 5
             else
               echo "Could not check backup repository: $check_err"
@@ -96,7 +97,7 @@ jobs:
             fi
           fi
 
-          # Backup repository clone
+          # Clone destination
           if ! git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
               clone "https://github.com/$DEST_USER/$BACKUP_REPO.git" "$DEST_DIR"; then
             echo "Could not clone backup repository."
@@ -106,9 +107,10 @@ jobs:
           dgit config user.name "backup-bot"
           dgit config user.email "backup-bot@users.noreply.github.com"
           dgit checkout -B main >/dev/null 2>&1
+
           mkdir -p "$DEST_DIR/_bundles"
 
-          # Source repositories
+          # Discover repositories
           if ! GH_TOKEN="$SOURCE_TOKEN" gh api \
             --paginate "user/repos?per_page=100&affiliation=owner" \
             --jq '.[].name' > repos.txt; then
@@ -119,8 +121,6 @@ jobs:
           TOTAL=$(wc -l < repos.txt)
           echo "Discovered $TOTAL repositories."
 
-          IFS=',' read -r -a ONLY_LIST <<< "$ONLY_REPOS"
-
           while read -r repo; do
             [ -z "$repo" ] && continue
 
@@ -130,100 +130,64 @@ jobs:
               continue
             fi
 
-            # Test mode: sirf chuni hui repos
-            if [ -n "${ONLY_REPOS:-}" ]; then
-              match=0
-              for o in "${ONLY_LIST[@]}"; do
-                o=$(echo "$o" | xargs)
-                if [ "$repo" = "$o" ]; then match=1; fi
-              done
-              if [ "$match" -eq 0 ]; then
-                continue
-              fi
-            fi
-
             echo "Backing up: $repo"
-            MIR="$MIRROR/$repo.git"
 
-            # Full mirror clone (sab branches, tags, history)
-            rm -rf "$MIR"
-            if ! sgit clone --mirror "https://github.com/$SOURCE_USER/$repo.git" "$MIR"; then
+            rm -rf "$SRC_DIR/$repo"
+
+            # Full clone: all branches, tags and history
+            if ! sgit clone "https://github.com/$SOURCE_USER/$repo.git" "$SRC_DIR/$repo"; then
               echo "Clone failed: $repo"
               FAILED=$((FAILED + 1))
-              rm -rf "$MIR"
+              rm -rf "$SRC_DIR/$repo"
               continue
             fi
 
-            refs=$(git -C "$MIR" for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags | sort)
+            # Create complete Git bundle before removing .git
+            mkdir -p "$DEST_DIR/_bundles"
 
-            if [ -z "$refs" ]; then
-              echo "Empty repository, nothing to back up: $repo"
-              SUCCESS=$((SUCCESS + 1))
-              rm -rf "$MIR"
+            if ! git -C "$SRC_DIR/$repo" bundle create \
+                "$DEST_DIR/_bundles/$repo.bundle" --all; then
+              echo "Bundle creation failed: $repo"
+              FAILED=$((FAILED + 1))
+              rm -rf "$SRC_DIR/$repo"
+              rm -f "$DEST_DIR/_bundles/$repo.bundle"
               continue
             fi
 
-            nb=$(git -C "$MIR" for-each-ref --format='%(refname)' refs/heads | wc -l)
-            nt=$(git -C "$MIR" for-each-ref --format='%(refname)' refs/tags | wc -l)
-            echo "Branches: $nb | Tags: $nt"
-
-            BUNDLE="$DEST_DIR/_bundles/$repo.bundle"
-            REFFILE="$DEST_DIR/_bundles/$repo.refs"
-
-            # Bundle sirf tab dobara banao jab branches/tags badlin
-            old_refs=""
-            [ -f "$REFFILE" ] && old_refs=$(cat "$REFFILE")
-
-            if [ "$refs" != "$old_refs" ] || [ ! -f "$BUNDLE" ]; then
-              if ! git -C "$MIR" bundle create "$BUNDLE" --branches --tags HEAD >/dev/null 2>&1; then
-                if ! git -C "$MIR" bundle create "$BUNDLE" --branches --tags >/dev/null 2>&1; then
-                  echo "Bundle creation failed: $repo"
-                  FAILED=$((FAILED + 1))
-                  rm -rf "$MIR"
-                  continue
-                fi
-              fi
-
-              size=$(stat -c%s "$BUNDLE")
-              echo "Bundle size: $((size / 1024 / 1024)) MB"
-              if [ "$size" -gt "$MAX_BUNDLE_BYTES" ]; then
-                echo "Bundle 95 MB se bada hai, GitHub push reject karega: $repo"
-                rm -f "$BUNDLE" "$REFFILE"
-                FAILED=$((FAILED + 1))
-                rm -rf "$MIR"
-                continue
-              fi
-              printf '%s\n' "$refs" > "$REFFILE"
-            else
-              echo "Branches/tags unchanged, bundle skip."
-            fi
-
-            # Latest files folder (padhne ke liye)
+            # Copy working files as snapshot
             rm -rf "${DEST_DIR:?}/$repo"
             mkdir -p "$DEST_DIR/$repo"
-            git -C "$MIR" archive HEAD 2>/dev/null | tar -x -C "$DEST_DIR/$repo"
 
-            rm -rf "$MIR"
+            cp -a "$SRC_DIR/$repo/." "$DEST_DIR/$repo/"
 
-            dgit add -A -- "$repo" "_bundles/$repo.bundle" "_bundles/$repo.refs"
-            if ! dgit diff --cached --quiet -- "$repo" "_bundles/$repo.bundle" "_bundles/$repo.refs"; then
+            # Remove Git metadata from snapshot folder
+            rm -rf "$DEST_DIR/$repo/.git"
+
+            rm -rf "$SRC_DIR/$repo"
+
+            # Stage snapshot and bundle
+            dgit add -A -- "$repo" "_bundles/$repo.bundle"
+
+            if ! dgit diff --cached --quiet -- "$repo" "_bundles/$repo.bundle"; then
               CHANGED=$((CHANGED + 1))
-              echo "Changes detected in: $repo"
+              echo "Changes detected: $repo"
             else
               echo "No changes: $repo"
             fi
 
             SUCCESS=$((SUCCESS + 1))
+
           done < repos.txt
 
-          # Ek hi commit aur ek hi push
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "DRY RUN: commit/push skip kiya."
-          elif ! dgit diff --cached --quiet; then
+          # Commit and push once
+          if ! dgit diff --cached --quiet; then
             dgit commit -q -m "Backup $(date -u +'%Y-%m-%d %H:%M UTC')"
+
             push_out=$(dgit push origin HEAD:main 2>&1)
             push_rc=$?
+
             echo "$push_out"
+
             if [ $push_rc -ne 0 ]; then
               echo "Push failed."
               FAILED=$((FAILED + SUCCESS))
@@ -245,7 +209,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
           {
-            echo "## Repository Backup Summary (DRY_RUN=$DRY_RUN)"
+            echo "## Repository Backup Summary"
             echo "- Backed up: $SUCCESS/$TOTAL_BACKUP"
             echo "- Changed: $CHANGED"
             echo "- Failed: $FAILED"
@@ -267,17 +231,11 @@ jobs:
           RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
 
-          if [ "$DRY_RUN" = "true" ]; then
-            TITLE="Repo backup TEST (dry run) succeeded"
-            LINE="${SUCCESS}/${TOTAL_BACKUP} repos checked. Push nahi hua."
-          else
-            TITLE="Repo backup succeeded"
-            LINE="${SUCCESS}/${TOTAL_BACKUP} repos backed up — ${CHANGED} changed."
-          fi
+          LINE="${SUCCESS}/${TOTAL_BACKUP} repos backed up — ${CHANGED} changed."
 
           PAYLOAD=$(jq -n \
-            --arg text ":white_check_mark: $TITLE" \
-            --arg title ":white_check_mark: *$TITLE*" \
+            --arg text ":white_check_mark: Repo backup succeeded" \
+            --arg title ":white_check_mark: *Repo backup succeeded*" \
             --arg line "$LINE" \
             --arg link "<${RUN_URL}|View run> · ${REPO_NAME}" \
             '{text: $text, attachments: [{color: "#2eb886", mrkdwn_in: ["text"], text: ($title + "\n" + $line + "\n" + $link)}]}')
