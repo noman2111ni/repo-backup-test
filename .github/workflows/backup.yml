@@ -93,7 +93,7 @@ jobs:
             fi
           fi
 
-          # Clone destination repository
+          # Clone destination
           if ! git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $DEST_AUTH" \
               clone "https://github.com/$DEST_USER/$BACKUP_REPO.git" "$DEST_DIR"; then
             echo "Could not clone backup repository."
@@ -117,25 +117,20 @@ jobs:
           TOTAL=$(wc -l < repos.txt)
           echo "Discovered $TOTAL repositories."
 
-          # Create fresh manifest
+          # Start manifest
           MANIFEST="$DEST_DIR/MANIFEST.md"
 
           {
-            echo "# Backup Manifest"
+            echo "# Backup manifest"
             echo
             echo "Last run: $(date -u +'%Y-%m-%d %H:%M UTC')"
             echo
-            echo "Source account: $SOURCE_USER"
-            echo
             echo "Repositories backed up: pending"
             echo
-            echo "## Repository Summary"
-            echo
-            echo "| Repository | Default branch | Latest commit | Last commit (UTC) | Author | Branches | Tags |"
-            echo "|---|---|---|---|---|---:|---:|"
+            echo "| Repo | Default branch | Commit | Last commit (UTC) | Author | Branches |"
+            echo "|---|---|---|---|---|---:|"
           } > "$MANIFEST"
 
-          # Temporary detailed inventory
           DETAILS="$WORK/details.md"
           > "$DETAILS"
 
@@ -150,7 +145,6 @@ jobs:
 
             echo "Backing up: $repo"
 
-            # Get repository metadata
             repo_info=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_USER/$repo" 2>/dev/null)
 
             if [ -z "$repo_info" ]; then
@@ -164,7 +158,7 @@ jobs:
 
             rm -rf "$repo_dir"
 
-            # Snapshot only the default branch
+            # Snapshot default branch
             if ! sgit clone --depth 1 --branch "$default_branch" \
                 "https://github.com/$SOURCE_USER/$repo.git" "$repo_dir"; then
               echo "Clone failed: $repo"
@@ -173,25 +167,23 @@ jobs:
               continue
             fi
 
-            # Commit metadata
             commit_sha=$(git -C "$repo_dir" rev-parse HEAD)
             commit_short=$(git -C "$repo_dir" rev-parse --short HEAD)
             commit_date=$(git -C "$repo_dir" log -1 --format=%cI)
             author=$(git -C "$repo_dir" log -1 --format=%an)
+            last_message=$(git -C "$repo_dir" log -1 --format=%s)
 
-            # Branch inventory
+            # Sanitize table values
+            author=${author//|/ }
+            last_message=${last_message//|/ }
+            last_message=${last_message//$'\n'/ }
+
+            # Get all branch names
             branches=$(GH_TOKEN="$SOURCE_TOKEN" gh api \
               --paginate "repos/$SOURCE_USER/$repo/branches?per_page=100" \
               --jq '.[].name' 2>/dev/null)
 
             branch_count=$(printf '%s\n' "$branches" | sed '/^$/d' | wc -l)
-
-            # Tag inventory
-            tags=$(GH_TOKEN="$SOURCE_TOKEN" gh api \
-              --paginate "repos/$SOURCE_USER/$repo/tags?per_page=100" \
-              --jq '.[].name' 2>/dev/null)
-
-            tag_count=$(printf '%s\n' "$tags" | sed '/^$/d' | wc -l)
 
             # Replace snapshot folder
             rm -rf "$DEST_DIR/repos/$repo"
@@ -199,57 +191,44 @@ jobs:
 
             cp -a "$repo_dir/." "$DEST_DIR/repos/$repo/"
 
-            # Remove Git metadata from snapshot
+            # Remove Git metadata
             rm -rf "$DEST_DIR/repos/$repo/.git"
             rm -rf "$repo_dir"
 
-            # Add summary to manifest
-            {
-              echo "| $repo | $default_branch | $commit_short | $commit_date | $author | $branch_count | $tag_count |"
-            } >> "$MANIFEST"
+            # Summary table
+            echo "| $repo | $default_branch | $commit_short | $commit_date | $author | $branch_count |" >> "$MANIFEST"
 
-            # Detailed branches and tags
+            # Collapsible branch list
             {
               echo
-              echo "### $repo"
+              echo "<details>"
+              echo "<summary>$repo — $branch_count branches — last: $last_message</summary>"
               echo
-              echo "**Default branch:** $default_branch"
-              echo
-              echo "**Latest commit:** $commit_sha"
-              echo
-              echo "**Branches ($branch_count):**"
-              echo
-
               if [ -n "$branches" ]; then
                 while IFS= read -r branch; do
                   [ -z "$branch" ] && continue
                   echo "- $branch"
                 done <<< "$branches"
               else
-                echo "- No branches listed"
+                echo "- No branches found"
               fi
-
               echo
-              echo "**Tags ($tag_count):**"
+              echo "</details>"
               echo
-
-              if [ -n "$tags" ]; then
-                while IFS= read -r tag; do
-                  [ -z "$tag" ] && continue
-                  echo "- $tag"
-                done <<< "$tags"
-              else
-                echo "- No tags"
-              fi
             } >> "$DETAILS"
 
             SUCCESS=$((SUCCESS + 1))
+
           done < repos.txt
 
-          # Append detailed inventory
-          cat "$DETAILS" >> "$MANIFEST"
+          # Append collapsible branches
+          {
+            echo
+            echo "## Branches"
+            echo
+            cat "$DETAILS"
+          } >> "$MANIFEST"
 
-          # Update repository count
           sed -i "s/Repositories backed up: pending/Repositories backed up: $SUCCESS/" "$MANIFEST"
 
           # README
@@ -259,20 +238,17 @@ jobs:
 
           This repository contains automated snapshots of source repositories.
 
-          - `repos/` contains repository file snapshots.
-          - `MANIFEST.md` contains repository details, branch inventory and tag inventory.
+          - `repos/` contains default branch file snapshots.
+          - `MANIFEST.md` contains repository summaries and collapsible branch inventories.
 
-          Snapshots contain the default branch files only.
-          Branches and tags are recorded in the manifest as inventory information.
-          This backup does not preserve full Git commit history.
+          This backup stores snapshot files only and does not preserve full Git history.
           EOF
           fi
 
-          # Stage backup and manifest
+          # Stage
           dgit add -A -- repos MANIFEST.md README.md
 
           if ! dgit diff --cached --quiet; then
-            CHANGED=$SUCCESS
             dgit commit -q -m "Backup $(date -u +'%Y-%m-%d %H:%M UTC')"
 
             push_out=$(dgit push origin HEAD:main 2>&1)
@@ -285,6 +261,8 @@ jobs:
               FAILED=$((FAILED + SUCCESS))
               SUCCESS=0
               CHANGED=0
+            else
+              CHANGED=$SUCCESS
             fi
           else
             echo "Nothing to commit. Backup already up to date."
